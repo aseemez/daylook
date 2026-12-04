@@ -65,3 +65,6 @@ dist/
 
 # Local handoff/progress doc — kept on disk, never committed
 PROGRESS.md
+
+# Native OCR helper is built from packaging/ocr.swift.
+daylook/bin/

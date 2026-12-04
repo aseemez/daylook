@@ -1,26 +1,19 @@
-"""FastAPI wrapper (build step 9) — minimal, local-only, dev-only (no auth).
-
-Two endpoints over the Root Agent:
-  * ``POST /chat``  — ``{"message": str, "session_id": str | null}`` -> ``{"reply", "session_id"}``.
-    A null ``session_id`` starts a new ADK session and returns its id; reusing the id keeps the
-    session's refinements. Synchronous (no streaming in v1 — can be added later without touching
-    the agent layer).
-  * ``GET /health`` — 200 with a small status payload.
-
-Run locally:
-    uvicorn daylook.api.main:app --reload
-"""
+"""Local HTTP interface for the journal, capture controls, and settings."""
 
 from __future__ import annotations
 
 import os
 import threading
 from datetime import datetime
+from datetime import timedelta
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from daylook import config, settings
 from daylook.agents.capture import CaptureAgent
@@ -31,20 +24,41 @@ from daylook.agents.root import RootAgent
 # from a frozen (PyInstaller) bundle, where package data sits next to the .pyc.
 _STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="Daylook", version="0.1.0")
+@asynccontextmanager
+async def lifespan(app):
+    _start_auto_journal()
+    yield
+    _stop_auto_journal()
+
+
+app = FastAPI(title="Daylook", version="0.2.0", lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def local_origin_only(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin != f"{request.url.scheme}://{request.headers.get('host')}":
+        return JSONResponse({"detail": "Only the local Daylook window can make this request."}, status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 _root: RootAgent | None = None
+_root_lock = threading.Lock()
 
 
 def get_root() -> RootAgent:
     """Lazily build a single Root Agent so ADK session state persists across requests."""
     global _root
-    if _root is None:
-        _root = RootAgent()
+    with _root_lock:
+        if _root is None:
+            _root = RootAgent()
     return _root
-
-
-_memory: MemoryAgent | None = None
 
 
 def get_memory() -> MemoryAgent:
@@ -55,30 +69,23 @@ def get_memory() -> MemoryAgent:
     orchestration graph. Same clean Memory interface, so this stays true if Memory is ever split
     into its own service.
     """
-    global _memory
-    if _memory is None:
-        _memory = MemoryAgent()
-    return _memory
+    memory = MemoryAgent()
+    try:
+        yield memory
+    finally:
+        memory.close()
 
 
-# --- Hourly auto-journal -----------------------------------------------------------------
-#
-# The journal used to be built only when the user happened to ask about their day — capture
-# could run for 14 hours and the day stayed invisible until a chat prompt kicked the pipeline
-# (and one hung model call could stall even that). Instead, a background thread processes
-# whatever is pending on a fixed cadence, so the journal is always at most an hour behind and
-# a "what did I do today" answers instantly from (nearly) current data. The chat path still
-# triggers processing too; the pipeline's process-wide lock keeps the two from colliding.
-#
-# 0 disables (tests, dev shells that don't want surprise model calls). First catch-up pass
-# runs a minute after boot so a multi-day backlog starts clearing without any prompt.
-AUTO_JOURNAL_SECONDS = int(os.environ.get("DAYLOOK_AUTO_JOURNAL_SECONDS", "3600"))
+# Background processing. One pass per minute; 0 disables it for isolated tests.
+AUTO_JOURNAL_SECONDS = int(os.environ.get("DAYLOOK_AUTO_JOURNAL_SECONDS", "60"))
 _auto_journal_stop = threading.Event()
 _auto_journal_thread: threading.Thread | None = None
+_processing = {"running": False, "last_updated": None, "error": None}
+_update_lock = threading.Lock()
 
 
 def _auto_journal_once() -> None:
-    """One catch-up pass: process pending events if there are any and a model is reachable.
+    """Process pending observations locally; retain events if persistence fails.
 
     Builds its own MemoryAgent/Pipeline (own SQLite connection) — this runs on a thread, and
     sharing the request handlers' connection would race them. Never raises: a failed pass
@@ -87,40 +94,28 @@ def _auto_journal_once() -> None:
     from daylook.observability import observe
     from daylook.pipeline import Pipeline
 
+    if not _update_lock.acquire(blocking=False):
+        return
     try:
-        if not config.model_configured():
-            return
         if CaptureAgent().pending_count() == 0:
             return
+        _processing.update(running=True, error=None)
         memory = MemoryAgent()
         try:
             with observe("pipeline", "auto_journal") as rec:
                 result = Pipeline(memory).process_day()
                 rec["output"] = f"journaled {result.get('date') or 'nothing'}"
-            _import_screentime(memory)
+                _processing["last_updated"] = datetime.now().isoformat()
         finally:
             memory.close()
     except Exception as e:
+        _processing["error"] = str(e)[:200]
         with observe("pipeline", "auto_journal_error", str(e)[:120]):
             pass
-    _prune_processed()
-
-
-def _import_screentime(memory: MemoryAgent) -> None:
-    """Fold cross-device (iPhone/iPad) Screen Time usage into the journal, if available.
-
-    A no-op until the user grants Full Disk Access + enables Share Across Devices (the reader
-    reports ``available=False`` and we stay quiet). Best-effort — never blocks journaling.
-    """
-    from daylook.capture_script.screentime_import import import_screentime
-    from daylook.observability import observe
-    try:
-        result = import_screentime(memory)
-    except Exception:
-        return
-    if result.get("available"):
-        with observe("screentime", "import") as rec:
-            rec["output"] = f"{result['imported']} block(s) over {len(result['days'])} day(s)"
+    finally:
+        _processing["running"] = False
+        _update_lock.release()
+        _prune_processed()
 
 
 def _prune_processed() -> None:
@@ -131,7 +126,7 @@ def _prune_processed() -> None:
     including source_event_ids) is never touched — only the raw JPEG/JSON pairs age out.
     Best-effort by design: a locked file just waits for the next pass.
     """
-    days = config.PROCESSED_RETENTION_DAYS
+    days = settings.load().get("screenshot_retention_days", 7)
     if days <= 0:
         return
     import time
@@ -155,10 +150,9 @@ def _auto_journal_loop() -> None:
         _auto_journal_once()
 
 
-@app.on_event("startup")
 def _start_auto_journal() -> None:
     global _auto_journal_thread
-    if AUTO_JOURNAL_SECONDS <= 0 or (
+    if int(os.environ.get("DAYLOOK_AUTO_JOURNAL_SECONDS", AUTO_JOURNAL_SECONDS)) <= 0 or (
         _auto_journal_thread is not None and _auto_journal_thread.is_alive()
     ):
         return
@@ -169,70 +163,25 @@ def _start_auto_journal() -> None:
     _auto_journal_thread.start()
 
 
-@app.on_event("shutdown")
 def _stop_auto_journal() -> None:
     _auto_journal_stop.set()
-
-
-class ChatRequest(BaseModel):
-    message: str
-    session_id: str | None = None
-
-
-class ChatResponse(BaseModel):
-    reply: str
-    session_id: str
+    if _root is not None:
+        _root.stop_capture_process()
 
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
-    """Serve the chat page (single self-contained HTML file, no CDN)."""
+    """Serve the hourly journal; assets are bundled locally."""
     return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
-
-
-@app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest, root: RootAgent = Depends(get_root)) -> ChatResponse:
-    reply, session_id = await root.chat(req.message, req.session_id)
-    return ChatResponse(reply=reply, session_id=session_id)
-
-
-class SetupRequest(BaseModel):
-    invite_token: str
-    # Optional overrides — the UI sends only the token; these let a bring-your-own-key
-    # user (or a future settings screen) pick the mode / relay without a rebuild.
-    api_key_mode: str | None = None
-    relay_url: str | None = None
-
-
-@app.get("/setup")
-def get_setup() -> dict:
-    """Whether the app has a token/key yet — the UI shows its setup card when not configured."""
-    data = settings.load()
-    return {"configured": settings.is_configured(data), "mode": data.get("api_key_mode")}
-
-
-@app.post("/setup")
-def post_setup(req: SetupRequest) -> dict:
-    """Save the invite code (or own key) and apply it to the live process.
-
-    Applying to the environment here is what makes a code entered mid-session work without a
-    restart: ADK builds its model client lazily on the first /chat, and by then these env vars
-    are set. Safe as long as no model call has happened yet — the first-run flow guarantees it.
-    """
-    patch = {"invite_token": req.invite_token.strip()}
-    if req.api_key_mode:
-        patch["api_key_mode"] = req.api_key_mode
-    if req.relay_url is not None:
-        patch["relay_url"] = req.relay_url.strip()
-    data = settings.save(patch)
-    settings.apply_to_env(data)
-    return {"configured": settings.is_configured(data), "mode": data.get("api_key_mode")}
 
 
 class SettingsPatch(BaseModel):
     """Ambient-capture preferences (Phase 1). Any omitted field is left unchanged."""
     auto_start_capture: bool | None = None
     launch_at_login: bool | None = None
+    local_model_enabled: bool | None = None
+    excluded_apps: list[str] | None = Field(default=None, max_length=100)
+    screenshot_retention_days: int | None = Field(default=None, ge=1, le=30)
 
 
 @app.get("/settings")
@@ -242,6 +191,9 @@ def get_settings() -> dict:
     return {
         "auto_start_capture": bool(d.get("auto_start_capture")),
         "launch_at_login": bool(d.get("launch_at_login")),
+        "local_model_enabled": bool(d.get("local_model_enabled")),
+        "excluded_apps": d.get("excluded_apps", []),
+        "screenshot_retention_days": d.get("screenshot_retention_days", 7),
     }
 
 
@@ -257,6 +209,10 @@ def post_settings(req: SettingsPatch) -> dict:
         patch["auto_start_capture"] = bool(req.auto_start_capture)
     if req.launch_at_login is not None:
         patch["launch_at_login"] = bool(req.launch_at_login)
+    for key in ("local_model_enabled", "excluded_apps", "screenshot_retention_days"):
+        value = getattr(req, key)
+        if value is not None:
+            patch[key] = value
     data = settings.save(patch)
     login_applied = None
     if req.launch_at_login is not None:
@@ -266,6 +222,9 @@ def post_settings(req: SettingsPatch) -> dict:
         "auto_start_capture": bool(data.get("auto_start_capture")),
         "launch_at_login": bool(data.get("launch_at_login")),
         "login_item_applied": login_applied,
+        "local_model_enabled": bool(data.get("local_model_enabled")),
+        "excluded_apps": data.get("excluded_apps", []),
+        "screenshot_retention_days": data.get("screenshot_retention_days", 7),
     }
 
 
@@ -315,12 +274,69 @@ def journal_day(date: str, memory: MemoryAgent = Depends(get_memory)) -> dict:
     }
 
 
+def _valid_date(date: str) -> None:
+    try:
+        if datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d") != date:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Use a date in YYYY-MM-DD format.")
+
+
+@app.get("/journal/{date}/hours")
+def journal_hours(date: str, memory: MemoryAgent = Depends(get_memory)) -> dict:
+    from daylook.timeline import hourly_timeline
+    _valid_date(date)
+    day = memory.get_journal(date)
+    return {**hourly_timeline(date, memory.get_blocks(date)),
+            "updated_at": day.get("created_at") if day else None}
+
+
+@app.get("/journal/{date}/export")
+def export_day(date: str, memory: MemoryAgent = Depends(get_memory)):
+    import csv
+    import io
+    _valid_date(date)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Start", "End", "Task", "Category", "App", "Seconds", "Detail"])
+    def cell(value):
+        text = str(value or "")
+        return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+    for b in memory.get_blocks(date):
+        writer.writerow([cell(b.get(k)) for k in ("start", "end", "label", "category", "app_name", "duration_seconds", "detail")])
+    return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="daylook-{date}.csv"'})
+
+
+@app.post("/process")
+def process_now():
+    if _processing["running"]:
+        return {"busy": True}
+    _auto_journal_once()
+    if _processing["error"]:
+        raise HTTPException(status_code=500, detail=_processing["error"])
+    return dict(_processing)
+
+
+@app.get("/model/status")
+def model_status():
+    from daylook.local_model import status
+    return status()
+
+
+@app.post("/model/download")
+def model_download():
+    from daylook.local_model import download
+    try:
+        return download()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)[:200])
+
+
 class BlockIn(BaseModel):
-    """A user-authored calendar entry. Times are wall-clock ``HH:MM`` on the day being edited;
-    the server anchors them to that date and computes the duration."""
-    start: str            # "HH:MM"
-    end: str              # "HH:MM"
-    label: str
+    """One journal entry, with local clock times on its selected date."""
+    start: str = Field(max_length=8)
+    end: str = Field(max_length=8)
+    label: str = Field(max_length=180)
     detail: str | None = None
     category: str | None = None
     app_name: str | None = None
@@ -336,16 +352,19 @@ class BlockPatch(BaseModel):
 
 
 def _resolve_times(date: str, start: str, end: str) -> tuple[str, str, int]:
-    """Turn a date + two ``HH:MM`` strings into ISO timestamps and a positive duration.
-
-    Raises 400 on malformed times or a non-positive span so the UI can show a clear error
-    instead of writing a nonsensical block.
-    """
+    """Accept clock times with optional seconds and 24:00 as the end of the day."""
     try:
-        s = datetime.strptime(f"{date} {start}", "%Y-%m-%d %H:%M")
-        e = datetime.strptime(f"{date} {end}", "%Y-%m-%d %H:%M")
+        day_start = datetime.strptime(date, "%Y-%m-%d")
+
+        def clock(value: str) -> datetime:
+            fmt = "%H:%M:%S" if value.count(":") == 2 else "%H:%M"
+            time = datetime.strptime(value, fmt).time()
+            return datetime.combine(day_start.date(), time)
+
+        s = clock(start)
+        e = day_start + timedelta(days=1) if end in ("24:00", "24:00:00") else clock(end)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Times must be HH:MM (24-hour).")
+        raise HTTPException(status_code=400, detail="Use 24-hour times such as 09:15 or 09:15:12.")
     dur = int((e - s).total_seconds())
     if dur <= 0:
         raise HTTPException(status_code=400, detail="End time must be after start time.")
@@ -382,9 +401,9 @@ def edit_block(
     if req.app_name is not None:
         fields["app_name"] = req.app_name.strip()
     if req.start is not None or req.end is not None:
-        # Re-derive both timestamps + duration together so start/end/duration stay consistent.
-        start = req.start if req.start is not None else existing["start"][11:16]
-        end = req.end if req.end is not None else existing["end"][11:16]
+        start = req.start if req.start is not None else existing["start"][11:19]
+        old_end = "24:00" if existing["end"][:10] != date else existing["end"][11:19]
+        end = req.end if req.end is not None else old_end
         fields["start"], fields["end"], fields["duration_seconds"] = _resolve_times(date, start, end)
     block = memory.update_block(block_id, **fields)
     return {"block": block}
@@ -419,7 +438,7 @@ def remove_block(date: str, block_id: int, memory: MemoryAgent = Depends(get_mem
 
 
 class CaptureStart(BaseModel):
-    minutes: int = 0  # 0 = run until stopped
+    minutes: int = Field(default=0, ge=0, le=1440)
 
 
 @app.get("/capture/status")
@@ -459,9 +478,14 @@ def health() -> dict:
         pending = CaptureAgent().pending_count()
     except Exception:
         pending = None
+    from daylook.local_analysis import ocr_status
     return {
         "status": "ok",
-        "model_configured": config.model_configured(),
-        "model": config.DEFAULT_MODEL,
+        "app": "daylook",
+        "mode": "local",
+        "model_configured": True,
+        "model": "local",
         "pending_events": pending,
+        "processing": dict(_processing),
+        "ocr": ocr_status(),
     }

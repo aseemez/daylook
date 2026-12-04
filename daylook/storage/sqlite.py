@@ -66,7 +66,10 @@ class Store:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(_SCHEMA)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS suppressed_events (event_id TEXT PRIMARY KEY)")
         self._migrate()
         self.conn.commit()
 
@@ -92,30 +95,32 @@ class Store:
                 "created_at=excluded.created_at",
                 (date, writeup, now),
             )
-            # Only clear THIS Mac's pipeline-derived blocks. Hand-added blocks (manual=1) and
-            # blocks imported from another device's Screen Time (source!='mac') are kept, so
-            # re-processing a day never wipes the user's edits or their phone/iPad activity.
-            self.conn.execute(
-                "DELETE FROM blocks WHERE date = ? AND manual = 0 AND source = 'mac'", (date,))
-            self.conn.executemany(
-                "INSERT INTO blocks(date, start, end, label, detail, app_name, category, "
-                "duration_seconds, source_event_ids, manual, source) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'mac')",
-                [
-                    (
-                        date,
-                        b["start"],
-                        b["end"],
-                        b["label"],
-                        b.get("detail") or "",
-                        b["app_name"],
-                        b.get("category"),
-                        b.get("duration_seconds"),
-                        json.dumps(b.get("source_event_ids", [])),
-                    )
-                    for b in blocks
-                ],
-            )
+            existing = self.get_blocks(date)
+            suppressed = {r[0] for r in self.conn.execute("SELECT event_id FROM suppressed_events")}
+            protected = suppressed | {eid for b in existing if b["manual"] for eid in b["source_event_ids"]}
+            def identity(block):
+                ids = block.get("source_event_ids", [])
+                return (block["start"], block["app_name"], ids[0] if ids else "")
+            prior = {identity(b): b["id"] for b in existing if not b["manual"] and b["source"] == "mac"}
+            retained = set()
+            for b in blocks:
+                if protected.intersection(b.get("source_event_ids", [])):
+                    continue
+                values = (b["start"], b["end"], b["label"], b.get("detail") or "",
+                          b["app_name"], b.get("category"), b.get("duration_seconds"),
+                          json.dumps(b.get("source_event_ids", [])))
+                block_id = prior.get(identity(b))
+                if block_id is not None:
+                    self.conn.execute("UPDATE blocks SET start=?, end=?, label=?, detail=?, app_name=?, "
+                                      "category=?, duration_seconds=?, source_event_ids=? WHERE id=?",
+                                      (*values, block_id))
+                    retained.add(block_id)
+                else:
+                    self.conn.execute("INSERT INTO blocks(date,start,end,label,detail,app_name,category,"
+                                      "duration_seconds,source_event_ids,manual,source) "
+                                      "VALUES (?,?,?,?,?,?,?,?,?,0,'mac')", (date, *values))
+            obsolete = set(prior.values()) - retained
+            self.conn.executemany("DELETE FROM blocks WHERE id=?", [(bid,) for bid in obsolete])
 
     # --- reads ---
 
@@ -208,7 +213,7 @@ class Store:
         assignments = ", ".join(f"{k} = ?" for k in cols)
         with self.conn:
             cur = self.conn.execute(
-                f"UPDATE blocks SET {assignments} WHERE id = ?",
+                f"UPDATE blocks SET {assignments}, manual = 1 WHERE id = ?",
                 (*cols.values(), block_id),
             )
             return cur.rowcount > 0
@@ -216,6 +221,10 @@ class Store:
     def delete_block(self, block_id: int) -> bool:
         """Remove one block by id. Returns False if it didn't exist."""
         with self.conn:
+            block = self.get_block(block_id)
+            if block:
+                self.conn.executemany("INSERT OR IGNORE INTO suppressed_events(event_id) VALUES (?)",
+                                      [(eid,) for eid in block["source_event_ids"]])
             cur = self.conn.execute("DELETE FROM blocks WHERE id = ?", (block_id,))
             return cur.rowcount > 0
 

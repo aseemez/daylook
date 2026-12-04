@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Build Daylook.app with PyInstaller in a dedicated Python 3.13 env.
 #
-# Why a separate env: PyInstaller against Python 3.14 is unproven here, and we pin the exact
-# google-genai / google-adk versions the pipeline was validated on so a silent upstream change
-# can't break the frozen bundle. The dev .venv (3.14) is left untouched.
+# The build keeps its Python and packaging dependencies separate from the dev environment.
 #
 #   packaging/build.sh            # full build + smoke test
 #
@@ -12,6 +10,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+export PYINSTALLER_CONFIG_DIR="$REPO_ROOT/build/pyinstaller-cache"
 
 BUILD_VENV="packaging/.build-venv"
 PY_VERSION="3.13.7"
@@ -23,15 +22,16 @@ if [[ ! -d "$BUILD_VENV" ]]; then
 fi
 PY="$BUILD_VENV/bin/python"
 
-echo "==> Installing pinned deps + project (with capture extras) + PyInstaller"
-# --reinstall-package daylook is load-bearing: the project version rarely changes, so without
-# it uv would consider the already-installed copy "satisfied" and skip picking up local source
-# edits (e.g. the baked-in relay URL) — silently shipping a stale bundle.
-uv pip install --python "$PY" --reinstall-package daylook \
-    "google-adk==2.3.0" \
-    "google-genai==2.10.0" \
-    "pyinstaller>=6.6" \
-    ".[capture]"
+echo "==> Compiling offline Apple Vision helper"
+mkdir -p daylook/bin
+xcrun swiftc -O -module-cache-path "${TMPDIR:-/tmp}/daylook-swift-cache" \
+    packaging/ocr.swift -o daylook/bin/daylook-ocr
+
+# Existing build environments can build completely offline. First builds need these
+# dependencies; no Google SDK, account, or cloud credential is required.
+if [[ "${DAYLOOK_OFFLINE_BUILD:-0}" != "1" ]]; then
+    uv pip install --python "$PY" "pyinstaller>=6.6" ".[capture]"
+fi
 
 echo "==> Cleaning previous build artifacts"
 rm -rf build/pyi dist/Daylook dist/Daylook.app
@@ -78,17 +78,19 @@ codesign --verify --deep --strict "$APP" && echo "    signature OK ($(codesign -
 # (which would itself defeat TCC persistence during testing).
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 
-echo "==> Smoke-testing the frozen app (boots server, checks /health)"
-# Point at a throwaway home so the smoke run never touches the real journal.
-SMOKE_HOME="$(mktemp -d)"
-if DAYLOOK_HOME="$SMOKE_HOME" "$BIN" --smoke --no-browser; then
-    echo "==> Smoke test PASSED"
+echo "==> Checking the packaged offline pipeline"
+"$BIN" --self-test
+
+if [[ "${DAYLOOK_SKIP_SMOKE:-0}" == "1" ]]; then
+    echo "==> Live server smoke test SKIPPED by environment; run --smoke before distributing."
 else
-    echo "!! Smoke test FAILED — the bundle boots but /health did not answer" >&2
+    echo "==> Smoke-testing the frozen app"
+    SMOKE_HOME="$(mktemp -d)"
+    trap 'rm -rf "$SMOKE_HOME"' EXIT
+    DAYLOOK_HOME="$SMOKE_HOME" "$BIN" --smoke --no-browser
     rm -rf "$SMOKE_HOME"
-    exit 1
+    trap - EXIT
 fi
-rm -rf "$SMOKE_HOME"
 
 echo "==> Done: $APP"
 du -sh "$APP" | awk '{print "    bundle size: " $1}'

@@ -1,15 +1,7 @@
-# PyInstaller spec for Daylook.app (macOS, Apple Silicon).
-#
-# onedir (not onefile): a folder bundle is faster to start and far more reliable with a big,
-# dynamically-imported dependency tree like google-adk than unpacking a onefile at every launch.
-#
-# The heavy lifting is collect_all over the packages that PyInstaller's static analysis can't
-# fully follow (google.adk / google.genai pull data files and lazy submodules; uvicorn imports
-# its protocol/loop backends by string). Run from the repo root:
-#     pyinstaller packaging/daylook.spec --noconfirm
-#
-# The build env must have the project installed (`pip install -e '.[capture]'`) so `daylook`
-# and the mss/pyobjc capture deps are importable and get bundled.
+# Apple Silicon bundle: local journal, native OCR helper, no cloud SDKs.
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(SPECPATH).parent))
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_data_files
 
@@ -28,16 +20,12 @@ def _add_all(pkg):
 
 # Packages whose data/lazy imports PyInstaller misses on its own.
 for pkg in (
-    "google.adk",
-    "google.genai",
-    "google.auth",
-    "google.api_core",
-    "opentelemetry",
     "uvicorn",
     "fastapi",
     "starlette",
     "pydantic",
     "anyio",
+    "PIL",
     "mss",          # screenshots (capture child)
     "objc",         # pyobjc core
     "Quartz",       # CGWindowList (window title / z-order)
@@ -51,19 +39,20 @@ for pkg in (
 # Our own package: bundle the code and the chat UI static file.
 hiddenimports += collect_submodules("daylook")
 datas += collect_data_files("daylook", includes=["api/static/*"])
+binaries.append((str(Path(SPECPATH).parent / "daylook/bin/daylook-ocr"), "daylook/bin"))
 
 # uvicorn resolves these by string at runtime.
 hiddenimports += collect_submodules("uvicorn")
 
 a = Analysis(
     ["entry.py"],
-    pathex=[],
+    pathex=[str(Path(SPECPATH).parent)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "PyQt5", "PySide2", "PySide6", "PyQt6", "IPython", "notebook"],
+    excludes=["google", "mcp", "opentelemetry", "tkinter", "matplotlib", "PyQt5", "PySide2", "PySide6", "PyQt6", "IPython", "notebook"],
     noarchive=False,
 )
 
@@ -100,8 +89,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Daylook",
         "CFBundleDisplayName": "Daylook",
-        "CFBundleShortVersionString": "0.1.0",
-        "CFBundleVersion": "0.1.0",
+        "CFBundleShortVersionString": "0.2.0",
+        "CFBundleVersion": "0.2.0",
         "NSHighResolutionCapable": True,
         # Menubar background app (Phase 1): no Dock icon / app-switcher entry. The launcher
         # runs an NSStatusItem menu as the control surface; reopen (Finder double-click /

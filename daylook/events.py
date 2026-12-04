@@ -57,7 +57,9 @@ class CaptureEvent:
 
     def write_sidecar(self, folder: Path) -> Path:
         path = self.sidecar_path(folder)
-        path.write_text(json.dumps(self.to_dict(), indent=2))
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(self.to_dict(), indent=2))
+        temporary.replace(path)
         return path
 
 
@@ -69,7 +71,16 @@ def load_event(sidecar: Path) -> CaptureEvent:
 def load_events(folder: Path) -> list[CaptureEvent]:
     """Load all events in a folder, sorted by timestamp then event_id (stable order)."""
     folder = Path(folder)
-    events = [load_event(p) for p in folder.glob("*.json")]
+    events = []
+    for path in folder.glob("*.json"):
+        try:
+            event = load_event(path)
+            event.dt  # reject an invalid timestamp before it can block the whole backlog
+            if Path(event.event_id).name != event.event_id or not event.event_id:
+                continue
+            events.append(event)
+        except (ValueError, TypeError, KeyError, OSError):
+            continue  # retain unreadable files for recovery; process the valid events
     return sorted(events, key=lambda e: (e.timestamp, e.event_id))
 
 

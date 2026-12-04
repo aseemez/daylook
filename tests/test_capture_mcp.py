@@ -10,12 +10,13 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
+import os
 
 from daylook.agents.capture import FilesystemEventSource
 from daylook.agents.capture_mcp import MCPEventSource, mcp_available
 from daylook.capture_script.mock_generator import generate
 
-pytestmark = pytest.mark.skipif(not mcp_available(), reason="npx/mcp not available")
+pytestmark = pytest.mark.skipif(os.environ.get("RUN_MCP_TESTS") != "1" or not mcp_available(), reason="optional historical MCP integration: RUN_MCP_TESTS=1")
 
 
 def test_mcp_reads_same_events_as_plain(tmp_path):

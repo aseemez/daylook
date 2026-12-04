@@ -770,7 +770,7 @@ _BLOCK_KEYS = ("start", "end", "duration_seconds", "label", "category", "detail"
                "source_event_ids")
 
 
-def summarize_day(date: str | None, blocks: list[dict]) -> dict:
+def summarize_day(date: str | None, blocks: list[dict], *, merge: bool = True) -> dict:
     """Build the canonical day-summary dict from a flat block list.
 
     De-fragments the blocks (see :func:`merge_blocks`) and recomputes every aggregate from
@@ -780,7 +780,7 @@ def summarize_day(date: str | None, blocks: list[dict]) -> dict:
     # .get for `detail`: older stored rows and hand-written fixtures predate the column.
     clean = [{k: (b[k] if k != "detail" else (b.get("detail") or "")) for k in _BLOCK_KEYS}
              for b in sorted(blocks, key=lambda b: b["start"])]
-    merged = merge_blocks(clean)
+    merged = merge_blocks(clean) if merge else clean
     by_cat: Counter[str] = Counter()
     by_app: Counter[str] = Counter()
     for b in merged:

@@ -63,10 +63,39 @@ WindowKey = tuple[str, str]
 _SKIP_OWNERS = {
     "Window Server", "Dock", "Control Center", "Notification Center", "Spotlight",
     "Wallpaper", "WindowManager", "Screenshot", "Universal Control", "coreautha",
+    "UserNotificationCenter", "SecurityAgent", "loginwindow",
 }
+
+# Layer-zero windows include browser tooltips and small accessibility surfaces.
+# Avoid attributing an entire activity to one of those transient overlays.
+MIN_CONTENT_WINDOW_SIDE = 80
 
 
 # --- Debounce state machine (pure, no OS calls — this is what the tests exercise) -----
+
+def select_window(windows: list[dict], active_pid: int | None = None) -> dict | None:
+    """Pick the focused app's visible window, not the other Split View pane."""
+    for window in windows:
+        if window.get("kCGWindowLayer", 1) != 0:
+            continue
+        if active_pid is not None and window.get("kCGWindowOwnerPID") != active_pid:
+            continue
+        bounds = window.get("kCGWindowBounds")
+        if bounds and min(bounds.get("Width", 0), bounds.get("Height", 0)) < MIN_CONTENT_WINDOW_SIDE:
+            continue
+        owner = (window.get("kCGWindowOwnerName") or "").strip()
+        if owner and owner not in _SKIP_OWNERS:
+            return window
+    return None
+
+
+def clipped_window_region(bounds: dict, desktop: dict) -> dict | None:
+    """Screen coordinates can be negative when a display is left/above the primary."""
+    x = max(int(bounds["X"]), desktop["left"])
+    y = max(int(bounds["Y"]), desktop["top"])
+    right = min(int(bounds["X"] + bounds["Width"]), desktop["left"] + desktop["width"])
+    bottom = min(int(bounds["Y"] + bounds["Height"]), desktop["top"] + desktop["height"])
+    return {"left": x, "top": y, "width": right - x, "height": bottom - y} if right > x and bottom > y else None
 
 @dataclass
 class DebounceState:
@@ -310,8 +339,8 @@ def read_health() -> dict | None:
 class _Backend:
     """Bundle of the platform capture callables, resolved once via :func:`_load_backend`."""
 
-    frontmost: object            # () -> (app_name, window_title)
-    grab_primary: object         # () -> PIL.Image.Image (full-res primary display)
+    frontmost: object            # () -> WindowKey | None
+    grab_primary: object         # () -> PIL.Image.Image | None
     close: object = field(default=lambda: None)
 
 
@@ -339,7 +368,10 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
     except ImportError:  # pragma: no cover - Quartz missing is unusual if AppKit present
         CGWindowListCopyWindowInfo = None  # type: ignore
 
-    def frontmost() -> WindowKey:
+    focused_bounds = None
+
+    def frontmost() -> WindowKey | None:
+        nonlocal focused_bounds
         # Source of truth is the window-server z-order (CGWindowList), queried fresh on every
         # call. NSWorkspace.frontmostApplication() is deliberately NOT used as the primary signal:
         # in a long-running headless script (no NSApplication run loop) it returns a STALE value —
@@ -350,16 +382,28 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
             windows = CGWindowListCopyWindowInfo(
                 kCGWindowListOptionOnScreenOnly, kCGNullWindowID
             ) or []
-            for w in windows:
-                if w.get("kCGWindowLayer", 1) != 0:  # skip menubar/dock/control-center chrome
-                    continue
-                owner = (w.get("kCGWindowOwnerName") or "").strip()
-                if not owner or owner in _SKIP_OWNERS:
-                    continue
+            # The packaged app owns an NSApplication run loop, so NSWorkspace's
+            # frontmost PID is kept current. Restrict z-order to that app: the
+            # first visible window alone is not reliable in Split View/Stage Manager.
+            # CLI capture has no AppKit main loop; retain the Quartz-only fallback.
+            import sys
+            pid = None
+            if getattr(sys, "frozen", False):
+                active = NSWorkspace.sharedWorkspace().frontmostApplication()
+                pid = active.processIdentifier() if active else None
+            w = select_window(windows, pid)
+            if w is not None:
+                owner = w["kCGWindowOwnerName"].strip()
+                focused_bounds = w.get("kCGWindowBounds")
                 return (owner, w.get("kCGWindowName", "") or "")
-        # Fallback only if Quartz is somehow unavailable (may be stale, but better than nothing).
+            focused_bounds = None
+            return None
+        # If Quartz is unavailable, metadata remains useful for the diagnostic dry run.
         app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return (app.localizedName() or "Unknown", "")
+        focused_bounds = None
+        if not need_screenshots and app is not None:
+            return (app.localizedName() or "Unknown", "")
+        return None
 
     if not need_screenshots:
         # dry-run: detect switches without ever grabbing the screen.
@@ -377,9 +421,12 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
 
     sct = mss.mss()
 
-    def grab_primary() -> Image.Image:
-        # monitors[1] is the primary display (monitors[0] is the "all displays" bbox).
-        mon = sct.monitors[1]
+    def grab_primary() -> Image.Image | None:
+        # Crop to the focused window, including windows on external displays. The
+        # virtual-desktop bounds clip windows partly off-screen; negative X/Y is valid.
+        mon = clipped_window_region(focused_bounds, sct.monitors[0]) if focused_bounds else None
+        if mon is None:
+            return None
         shot = sct.grab(mon)
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
@@ -393,7 +440,8 @@ def _downscale(im: Image.Image) -> Image.Image:
     long_edge = max(im.size)
     if long_edge > config.IMAGE_MAX_EDGE:
         scale = config.IMAGE_MAX_EDGE / long_edge
-        im = im.resize((round(im.width * scale), round(im.height * scale)), Image.LANCZOS)
+        size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
+        im = im.resize(size, Image.LANCZOS)
     return im
 
 
@@ -420,11 +468,13 @@ def write_event(event: CaptureEvent, image: Image.Image, pending: Path) -> str:
 
     Returns the JPEG's md5 so the caller can feed the :class:`BlindnessDetector` without
     re-reading the file it just wrote."""
-    event.write_sidecar(pending)
     buf = io.BytesIO()
     _downscale(image).save(buf, "JPEG", quality=config.IMAGE_JPEG_QUALITY)
     data = buf.getvalue()
-    event.image_path(pending).write_bytes(data)
+    temp = event.image_path(pending).with_suffix(".jpg.tmp")
+    temp.write_bytes(data)
+    temp.replace(event.image_path(pending))
+    event.write_sidecar(pending)  # publish metadata last: readers now see a complete pair
     return hashlib.md5(data).hexdigest()
 
 
@@ -516,11 +566,14 @@ def run(
     if not dry_run:
         permission = preflight_screen_permission()
         if permission is False:
-            print("[real_capture] WARNING: macOS Screen Recording permission is NOT granted "
-                  "to this app — screenshots will show only the wallpaper. Grant it in "
-                  "System Settings > Privacy & Security > Screen Recording (this resets "
-                  "after app updates).")
+            # Publish the state before requesting access. The OS prompt can block.
+            backend.close()
+            write_health(permission, detector, running=False, state="permission_required")
             request_screen_permission()
+            raise RuntimeError(
+                "Enable Daylook in System Settings → Privacy & Security → "
+                "Screen & System Audio Recording, then reopen Daylook if asked."
+            )
         write_health(permission, detector, running=True)
 
     # Pause machinery. Manual pause = the pause_event; auto-pause = the StaleTracker.
@@ -607,6 +660,28 @@ def run(
             key = backend.frontmost()
             now = time.monotonic()
 
+            if key is None:
+                state = DebounceState()
+                last_emit_at = now
+                tracker.last_change_at = now
+                auto_paused = False
+                if not dry_run:
+                    write_health(permission, detector, running=True, state="no_window")
+                _wait()
+                continue
+
+            from daylook import settings
+            excluded = settings.load().get("excluded_apps", [])
+            if key[0].casefold() in {name.casefold() for name in excluded}:
+                state = DebounceState()
+                last_emit_at = now
+                tracker.last_change_at = now
+                auto_paused = False
+                if not dry_run:
+                    write_health(permission, detector, running=True, state="excluded")
+                _wait()
+                continue
+
             # Auto-pause: screen frozen past the threshold -> empty chair, stop heartbeating.
             if auto_pause_on and not auto_paused and tracker.stale(now):
                 auto_paused = True
@@ -619,7 +694,8 @@ def run(
                 revived = key != state.committed
                 if not revived and now - last_probe_at >= probe_interval:
                     last_probe_at = now
-                    revived = tracker.observe_frame(frame_signature(backend.grab_primary()), now)
+                    frame = backend.grab_primary()
+                    revived = frame is not None and tracker.observe_frame(frame_signature(frame), now)
                 if revived:
                     auto_paused = False
                     state = DebounceState()
@@ -643,10 +719,18 @@ def run(
                     print(f"[{kind}] {when:%H:%M:%S}  {app_name} — {window_title!r}")
                 else:
                     img = backend.grab_primary()
+                    if img is None:
+                        state = DebounceState()
+                        write_health(permission, detector, running=True, state="no_window")
+                        _wait()
+                        continue
+                    if (_stopping()
+                            or (pause_event is not None and pause_event.is_set())
+                            or (system_pause_event is not None and system_pause_event.is_set())):
+                        continue
                     event = make_event(app_name, window_title, when, kind=kind)
                     frame_hash = write_event(event, img, pending)
                     written += 1
-                    print(f"[event]  {event.event_id}  ({kind})  {app_name} — {window_title!r}")
                     detector.observe(kind, frame_hash)
                     # Feed the staleness clock: a switch is activity by definition; a
                     # heartbeat only counts if its content actually changed.

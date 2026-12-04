@@ -36,12 +36,14 @@ class Pipeline:
     def __init__(
         self,
         memory: MemoryAgent,
-        analyze_fn: Callable = analyze_batches,
-        journal_fn: Callable = write_journal,
+        analyze_fn: Callable | None = None,
+        journal_fn: Callable | None = None,
     ):
         self.memory = memory
-        self._analyze = analyze_fn
-        self._journal = journal_fn
+        from daylook.local_analysis import analyze_batches as local_analyze, write_journal as local_journal
+        self._local = analyze_fn is None
+        self._analyze = analyze_fn or local_analyze
+        self._journal = journal_fn or local_journal
 
     def process_day(
         self,
@@ -126,9 +128,27 @@ class Pipeline:
                 analyses = self._analyze(batches, pending_dir=capture.pending, use_cache=use_cache)
                 rec["output"] = f"{sum(len(a.blocks) for a in analyses)} blocks"
 
-            day = aggregate_day(analyses)
+            day = summarize_day(date, [b.to_dict() for a in analyses for b in a.blocks],
+                                merge=not self._local)
             day["date"] = date  # authoritative: the grouping key, not the first batch's guess
             day = self._merge_with_stored(date, day)
+            if self._local:
+                # Only join truly continuous observations of the same task. Never
+                # absorb short tasks or bridge unrecorded time to simplify the view.
+                merged = []
+                manual_ids = {eid for b in self.memory.get_blocks(date) if b.get("manual")
+                              for eid in b.get("source_event_ids", [])}
+                for b in day["blocks"]:
+                    if set(b["source_event_ids"]) & manual_ids:
+                        continue
+                    if (merged and merged[-1]["end"] == b["start"] and
+                            all(merged[-1][key] == b[key] for key in ("label", "app_name", "category"))):
+                        merged[-1]["end"] = b["end"]
+                        merged[-1]["duration_seconds"] += b["duration_seconds"]
+                        merged[-1]["source_event_ids"] += b["source_event_ids"]
+                    else:
+                        merged.append(dict(b))
+                day = summarize_day(date, merged, merge=False)
 
             with observe("journalist", "write_journal", f"{date}: {len(day['blocks'])} blocks") as rec:
                 writeup = self._journal(day, refinements=refinements, use_cache=use_cache)
@@ -167,11 +187,12 @@ class Pipeline:
         never made it out of pending). Manual (user-authored) blocks are untouched — they're
         preserved by the store itself on save.
         """
-        existing = [b for b in self.memory.get_blocks(date) if not b.get("manual")]
+        existing = [b for b in self.memory.get_blocks(date)
+                    if not b.get("manual") and b.get("source", "mac") == "mac"]
         if not existing:
             return day
         new_ids = {eid for blk in day["blocks"] for eid in blk["source_event_ids"]}
         kept = [b for b in existing if not (set(b["source_event_ids"]) & new_ids)]
         if not kept:
             return day
-        return summarize_day(date, kept + day["blocks"])
+        return summarize_day(date, kept + day["blocks"], merge=not self._local)

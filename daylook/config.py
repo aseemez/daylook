@@ -77,8 +77,8 @@ DEFAULT_MODEL = os.environ.get("DAYLOOK_MODEL", "gemini-2.5-flash")
 LITE_MODEL = "gemini-2.5-flash-lite"
 
 # Image handling for the Analyst (the only agent that receives images).
-IMAGE_MAX_EDGE = 1024   # px on the long edge before sending to the model
-IMAGE_JPEG_QUALITY = 70
+IMAGE_MAX_EDGE = 1600   # preserve small text for local OCR without saving full Retina frames
+IMAGE_JPEG_QUALITY = 75
 
 # --- Capture cadence ---
 # Capture is hybrid: an event fires on every debounced context switch (the semantic

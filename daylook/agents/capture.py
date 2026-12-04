@@ -1,4 +1,4 @@
-"""Capture Agent (build step 2).
+"""Capture event ingestion.
 
 Responsibility (and nothing more): read pending capture events, group them into batches
 (logical sessions / bounded time windows), hand each batch to the Analyst, and move ingested
@@ -131,10 +131,7 @@ class CaptureAgent:
         if source is not None:
             self.source = source
         else:
-            # Lazy import avoids a capture <-> capture_mcp circular import. Prefers the MCP
-            # read path (intended interface), falls back to plain filesystem if unavailable.
-            from daylook.agents.capture_mcp import make_event_source
-            self.source = make_event_source(self.pending)
+            self.source = FilesystemEventSource(self.pending)
 
     def read_pending(self) -> list[CaptureEvent]:
         return self.source.list_events()
