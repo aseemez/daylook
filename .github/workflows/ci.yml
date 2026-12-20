@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package and dev dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -e ".[capture,dev]"
+
+      - name: Compile Apple Vision OCR helper
+        run: |
+          mkdir -p daylook/bin
+          xcrun swiftc -O packaging/ocr.swift -o daylook/bin/daylook-ocr
+
+      - name: Run pytest
+        run: pytest -q
+
+      - name: Check journal JavaScript syntax
+        run: node --check daylook/api/static/app.js

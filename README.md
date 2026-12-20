@@ -1,176 +1,132 @@
 # Daylook
 
-A local work-journal that turns raw screen activity into a semantic daily timeline.
+A free, local-first macOS menu-bar app that builds an editable, clock-hour journal of the apps, websites, and tabs you actually used across your **Mac, iPhone, and iPad**.
 
-When you spend all day at a computer, the hours blur together and it is hard to remember what you
-actually worked on. Daylook watches your screen activity and reconstructs your day as
-readable activities, so you can look back, understand your habits, and plan a better tomorrow.
+No account. No cloud upload. No subscription. Everything stays in `~/.daylook` on your Mac.
 
-Instead of "Cursor: 3h, Chrome: 1h", the output looks like:
+---
 
-- 09:15–10:00 — Debugging auth flow in Cursor
-- 10:00–10:20 — Research on JWT rotation (Chrome, MDN + Stack Overflow)
-- 10:20–11:30 — PR review in GitHub
+## Features
 
-Capture is **hybrid**: an event fires when the active window or app changes (the meaning), plus a
-lightweight heartbeat every ~12 seconds while you stay focused on the same thing (the time — so a
-two-hour deep-work session counts as two hours, not one context switch). It runs entirely on your
-machine, stores everything locally, and exposes a small HTTP API. You talk to it through a chat
-interface, asking about the current day, past days, or how you want activity grouped.
+- **Hourly timeline & 24-hour rhythm:** Activity is split cleanly at clock-hour boundaries with an interactive 24-hour strip, search, and per-app deep dives.
+- **Website & tab grouping:** Browser activity (Chrome, Safari, Arc, Brave, etc.) is grouped into first-class websites and web apps rather than one giant "Chrome" bucket.
+- **Multi-device view (`All devices`, `Mac`, `iPhone`, `iPad`):** Computes overlap-safe wall-clock totals so simultaneous Mac + iPhone use is never double-counted or pushed over 24 hours.
+- **iPhone & iPad sync via Apple Biome (optional):** Reads macOS's local synced `App.InFocus` streams when Full Disk Access and Screen Time *Share Across Devices* are enabled — with live sync timestamps and 1-click recovery for missed iOS stop events (without fabricating phantom hours).
+- **Accurate, low-overhead Mac capture:** Tracks one focused window at a time (including Split View and external displays), debounces rapid Cmd-Tab flicker, automatically pauses on screen lock/sleep, and supports excluded apps and optional idle pause.
+- **Local intelligence:** Uses window titles + a compiled native Apple Vision OCR helper (`packaging/ocr.swift`). Optionally pairs with **Qwen3 0.6B** via local [Ollama](https://ollama.com) (`127.0.0.1:11434`) for refined task labels.
+- **Full ownership:** Edit any entry's title, category, or time, add offline activities, and export any day to CSV.
 
-## Status
+---
 
-**Complete and running.** The full pipeline works end to end against real Gemini 2.5 Flash,
-scores **5/5 on `eval.py`**, and serves over HTTP. Test suite: **78 passed, 6 skipped** (the
-skips are opt-in live-model tests plus one MCP case that needs `npx`). There's also a
-distribution track — a packaged Mac `.app`, a Cloud Run relay so invited users need only an
-invite code, and a landing page — documented in [`DISTRIBUTION.md`](./DISTRIBUTION.md).
+## Install
 
-All ten build steps from [`CLAUDE.md`](./CLAUDE.md) are implemented, including the real macOS
-capture script. See [Real screen capture](#real-screen-capture-macos) for the consent note, and
-[`PROGRESS.md`](./PROGRESS.md) for the detailed per-step handoff.
+Requires **macOS 12+** (prebuilt release targets **Apple Silicon**; Intel Macs can build from source below).
 
-## How it works
+### Option 1: Homebrew (Recommended)
 
-![Daylook architecture: a dumb capture layer feeds a pipeline of four agents (Capture, Analyst, Journalist, Memory) that the Root Agent orchestrates and the user chats with](architecture.png)
-
-Daylook has two layers, kept strictly separate.
-
-**The capture layer is deliberately simple.** It records what is on screen and nothing more.
-[`real_capture.py`](daylook/capture_script/real_capture.py) writes a capture event — a
-screenshot plus a small JSON file with the app name, window title, timestamp, and kind — on every
-debounced window switch, and as a stable-work heartbeat every ~12s in between. That is the entire
-layer — an event source that the agents read from. (Cost stays flat: the Analyst sends at most ~12
-keyframe screenshots per batch to the model; heartbeats mostly travel as text.)
-
-**The agent layer does all the thinking**, built on Google ADK as a hierarchy of five agents that
-a Root Agent coordinates:
-
-```
-pending/ → Capture Agent   (read + batch events, move to processed/, via an MCP filesystem tool)
-         → Analyst Agent    (vision: group events and label them into semantic blocks)
-         → Journalist Agent (turn the blocks into a readable daily writeup)
-         → Memory Agent      (save each day to SQLite, answer questions about past days)
-         → Root Agent        (the chat you talk to; holds per-session preferences)
+```bash
+brew tap aseemez/daylook https://github.com/aseemez/daylook.git
+brew install --cask --no-quarantine daylook
 ```
 
-Three design decisions are worth calling out (the full list is in `CLAUDE.md` and `PROGRESS.md`):
+Then open **Daylook** from `/Applications` (or Spotlight).
 
-- **Nothing is hallucinated, by construction.** The Analyst model only groups events and labels
-  them. Every hard fact (times, durations, app names, source event IDs) is computed in code from
-  the real events, so every block can be traced back to activity that was actually captured.
-- **Reruns are free.** An on-disk cache stores each model call keyed on its exact input. The first
-  run costs money; every rerun on the same data is served from disk. This is what makes iterating
-  on the pipeline and the eval affordable.
-- **Conversational preferences stay conversational.** Refinements like "don't count Slack as focus
-  time" live in ADK session state and are threaded into later prompts for that chat only. They
-  never touch the database.
+> **Note on `--no-quarantine`:** Prebuilt releases are currently ad-hoc signed rather than Apple-notarized. Passing `--no-quarantine` prevents macOS Gatekeeper from blocking first launch. If you installed without that flag, run:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Daylook.app
+> ```
+> To uninstall: `brew uninstall --cask daylook` (add `--zap` to also delete `~/.daylook`).
 
-## Stack
+### Option 2: Build & Install from Source
 
-Python 3.11+ · Google ADK · Gemini 2.5 Flash (free-tier API key in dev) · SQLite ·
-MCP filesystem server (with a plain-tool fallback) · pytest
-
-## Run it yourself
-
-This walks through capturing your own real screen activity and turning it into a journal you can
-chat with. You need macOS, Python 3.11+, and a free Gemini API key.
-
-### 1. Get the code
+Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/aseemez/daylook.git
 cd daylook
+packaging/build.sh --install
+open -a Daylook
 ```
 
-Open the folder in VS Code (or your editor) so you can read the agents in `daylook/agents/`
-while the system runs.
+`packaging/build.sh` compiles the native Swift Apple Vision OCR helper, bundles `Daylook.app` with PyInstaller, signs it (auto-picking an Apple Development certificate in your keychain if present so macOS permissions survive rebuilds), runs offline self-tests and a loopback smoke test, and atomically installs `/Applications/Daylook.app`.
 
-### 2. Create a virtual environment and install
+---
+
+## Permissions & Privacy
+
+Daylook runs entirely on `127.0.0.1` and never sends your activity to any remote server.
+
+1. **Screen Recording (Mac activity):** Open Daylook, click **Start recording**, and enable **Daylook** in **System Settings → Privacy & Security → Screen & System Audio Recording** (quit & reopen Daylook after granting).
+2. **Full Disk Access (optional — iPhone & iPad sync):**
+   - Enable **System Settings → Screen Time → Share Across Devices** on your Mac, iPhone, and iPad.
+   - Enable **Daylook** in **System Settings → Privacy & Security → Full Disk Access**.
+   - Click **Settings → Sync iPhone & iPad now** in Daylook (afterwards it syncs automatically every 5 minutes).
+   - *Good to know:* macOS's `biomesyncd` syncs iPhone activity in batches (paused while iPhone **Low Power Mode** is on) and iOS excludes apps that are locked/hidden with Face ID or have **Settings → Apps → \<App\> → Apple Intelligence & Siri → Learn from this App** turned off.
+3. **Local data & retention:** Journal data (`journal.sqlite`), settings (`settings.json`), and temporary screenshots live in `~/.daylook`. Raw screenshots are automatically pruned after 7 days (configurable 1–30 days in Settings). Excluded apps are checked before any screenshot is captured. Browser private windows are not automatically detected — pause recording or exclude the browser when needed.
+
+---
+
+## Optional Local AI Model (Ollama)
+
+Basic classification works completely offline with zero extra downloads. For richer task summaries, install [Ollama](https://ollama.com), open it, and click **Settings → Download model** in Daylook to pull **Qwen3 0.6B** (~523 MB):
+
+- Talks strictly to `127.0.0.1:11434` (never a remote proxy).
+- Receives short extracted text snippets, never raw screenshots.
+- Bounded to serialized calls, 6 new contexts per pass, 30s timeout, 512 generated tokens, 4,096 context window, 2 CPU threads, and `keep_alive: 0`.
+
+---
+
+## Time Accounting Guarantees
+
+- **No invented time:** Each Mac heartbeat credits at most 12 seconds (ending sooner on window switch, lock/sleep, or midnight). Unclosed iPhone sessions longer than 5 minutes are flagged as a telemetry gap with 1-click confirmation instead of silently fabricated.
+- **No double-counting:** Every clock hour is bounded at `≤ 3,600s` per device, and **All devices** computes the true wall-clock union across Mac, iPhone, and iPad.
+- **Clean midnight splits:** Sessions crossing midnight split cleanly at `00:00:00` local time.
+- **User edits always win:** Manual corrections override overlapping captured blocks and survive reprocessing.
+
+---
+
+## Development & Testing
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[capture,dev]"
+pip install -e '.[capture,dev]'
+
+# Compile Apple Vision OCR helper
+mkdir -p daylook/bin
+xcrun swiftc -O packaging/ocr.swift -o daylook/bin/daylook-ocr
+
+# Run isolated local dev server (never touches ~/.daylook)
+DAYLOOK_HOME=.dev_home daylook
 ```
 
-This installs the agent pipeline, the real-capture dependencies (`mss` + `pyobjc`, macOS-only), and
-the test tools. It also puts the `adk` command on your PATH, which you'll use in step 6.
-
-### 3. Connect it to Gemini
-
-Get a **free** API key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
-(no billing, no cloud project — about 30 seconds), then:
+Run the test suite and checks:
 
 ```bash
-cp .env.example .env      # then paste your key into GOOGLE_API_KEY
+.venv/bin/python -m pytest -q
+node --check daylook/api/static/app.js
+RUN_APP_SMOKE=1 .venv/bin/python -m pytest tests/test_api.py -k launcher_smoke
 ```
 
-The free tier's daily limits are plenty here: the on-disk response cache means repeated runs on
-the same data cost no requests at all.
-
-### 4. Let macOS see your screen
-
-Real capture reads the frontmost window and takes screenshots, so grant your terminal (or VS Code)
-**Screen Recording** permission under System Settings → Privacy & Security → Screen Recording, then
-restart it. Without this, capture still runs but window titles come back empty.
-
-### 5. Capture a real work session
-
-Each context switch — and a heartbeat every ~12s of stable work (`--heartbeat 0` disables) — writes
-a downscaled screenshot plus a JSON sidecar into `~/.daylook/pending/`.
+Build a distributable `.dmg`:
 
 ```bash
-# Safe first run — prints each app/window switch, writes nothing:
-python -m daylook.capture_script.real_capture --dry-run
-
-# Capture for 15 minutes, then stop on its own:
-python -m daylook.capture_script.real_capture --minutes 15
-
-# Or capture until you press Ctrl-C:
-python -m daylook.capture_script.real_capture
+CODESIGN_IDENTITY="-" packaging/build.sh
+packaging/make_dmg.sh dist/Daylook-0.2.0-arm64.dmg
 ```
 
-Work normally across a couple of apps for a few minutes so there's something to summarize. Tip: use
-separate full-screen windows and Cmd-Tab between them — in split screen, both apps' time is
-attributed to whichever one is focused.
+---
 
-### 6. Build the journal and query it from the terminal
+## Code Map
 
-Talk to the whole system right in your terminal with `adk run`, pointing it at the agent:
-
-```bash
-adk run adk_web/daylook_agent      # run from the repo root; starts an interactive chat
-```
-
-Then just type to it, one line at a time:
-
-- **`process today`** — runs the pipeline over what you captured and writes today's journal
-- **`what did I do today?`** — shows the timeline back to you
-- **`how much time did I spend in Cursor?`** — asks about the day you just built
-- **`don't count Slack as focus time`** — a refinement it honors for the rest of the chat
-
-You can also fire a single question without entering the chat:
-
-```bash
-adk run adk_web/daylook_agent "process today"
-adk run adk_web/daylook_agent "what did I work on this morning?"
-```
-
-### 7. Or use the browser dev UI
-
-Prefer a graphical chat? The same agent runs in ADK's web UI:
-
-```bash
-adk web adk_web            # run from the repo root, then open the URL it prints
-```
-
-Pick **daylook_agent** in the sidebar and use the same prompts as above.
-
-## Tests and evaluation
-
-```bash
-python eval.py            # scores the 5 criteria against a fixed fixture (free after the first run)
-pytest                    # 78 passed, 6 skipped — hermetic, no API calls
-RUN_LLM_TESTS=1 pytest    # include the live-model tests (first run costs)
-```
+| Component | Files |
+| --- | --- |
+| Mac menu-bar app & login item | `daylook/launcher.py`, `daylook/loginitem.py` |
+| Mac focus capture & permission health | `daylook/capture_script/real_capture.py`, `daylook/agents/root.py` |
+| iPhone / iPad Biome & Screen Time sync | `daylook/capture_script/screentime_import.py` |
+| Offline rules & Apple Vision OCR | `daylook/local_analysis.py`, `packaging/ocr.swift` |
+| Optional local Ollama model | `daylook/local_model.py` |
+| Pipeline & SQLite persistence | `daylook/pipeline.py`, `daylook/storage/sqlite.py` |
+| Overlap-safe clock-hour accounting | `daylook/timeline.py` |
+| Local FastAPI server & journal UI | `daylook/api/main.py`, `daylook/api/static/` |
+| Packaging & Homebrew Cask | `packaging/build.sh`, `packaging/make_dmg.sh`, `Casks/daylook.rb` |

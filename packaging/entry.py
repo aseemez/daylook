@@ -1,16 +1,4 @@
-"""Frozen-app entry point (the script PyInstaller compiles into Daylook.app).
-
-One binary, two roles, chosen by the first argument:
-
-  * ``--capture`` -> run the real screen-capture child (daylook.capture_script.real_capture).
-    The Root Agent re-launches this same bundle with ``--capture`` when the user says "start
-    tracking"; a frozen app can't do ``python -m module``, so this marker is how we get there.
-  * anything else -> the normal launcher (server + browser). ``--smoke`` / ``--no-browser`` flow
-    straight through to launcher.main.
-
-macOS sometimes passes a ``-psn_<n>`` process-serial-number argument on double-click; we drop it
-so argparse downstream doesn't choke.
-"""
+"""Frozen app entry point. --capture remains a manual diagnostic command."""
 
 import sys
 

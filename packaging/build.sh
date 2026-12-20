@@ -1,17 +1,30 @@
 #!/usr/bin/env bash
 # Build Daylook.app with PyInstaller in a dedicated Python 3.13 env.
 #
-# Why a separate env: PyInstaller against Python 3.14 is unproven here, and we pin the exact
-# google-genai / google-adk versions the pipeline was validated on so a silent upstream change
-# can't break the frozen bundle. The dev .venv (3.14) is left untouched.
+# The build keeps its Python and packaging dependencies separate from the dev environment.
 #
 #   packaging/build.sh            # full build + smoke test
+#   packaging/build.sh --install  # build, verify, and update /Applications/Daylook.app
+#   DAYLOOK_LIVE_UI=1 packaging/build.sh  # browser refresh picks up local journal UI edits
 #
 # Output: dist/Daylook.app
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+export PYINSTALLER_CONFIG_DIR="$REPO_ROOT/build/pyinstaller-cache"
+
+DEST_DIR="$REPO_ROOT/dist"
+if [[ "${1:-}" == "--install" && $# -le 2 ]]; then
+    DEST_DIR="${2:-/Applications}"
+    if [[ "${DAYLOOK_SKIP_SMOKE:-0}" == "1" ]]; then
+        echo "Installation requires the startup smoke test." >&2
+        exit 1
+    fi
+elif [[ $# -ne 0 ]]; then
+    echo "Usage: $0 [--install [directory]]" >&2
+    exit 2
+fi
 
 BUILD_VENV="packaging/.build-venv"
 PY_VERSION="3.13.7"
@@ -23,28 +36,36 @@ if [[ ! -d "$BUILD_VENV" ]]; then
 fi
 PY="$BUILD_VENV/bin/python"
 
-echo "==> Installing pinned deps + project (with capture extras) + PyInstaller"
-# --reinstall-package daylook is load-bearing: the project version rarely changes, so without
-# it uv would consider the already-installed copy "satisfied" and skip picking up local source
-# edits (e.g. the baked-in relay URL) — silently shipping a stale bundle.
-uv pip install --python "$PY" --reinstall-package daylook \
-    "google-adk==2.3.0" \
-    "google-genai==2.10.0" \
-    "pyinstaller>=6.6" \
-    ".[capture]"
+echo "==> Compiling offline Apple Vision helper"
+mkdir -p daylook/bin
+xcrun swiftc -O -module-cache-path "${TMPDIR:-/tmp}/daylook-swift-cache" \
+    packaging/ocr.swift -o daylook/bin/daylook-ocr
 
-echo "==> Cleaning previous build artifacts"
-rm -rf build/pyi dist/Daylook dist/Daylook.app
+# Existing build environments can build completely offline. First builds need these
+# dependencies; no Google SDK, account, or cloud credential is required.
+if [[ "${DAYLOOK_OFFLINE_BUILD:-0}" != "1" ]]; then
+    uv pip install --python "$PY" "pyinstaller>=6.6" ".[capture]"
+fi
 
+mkdir -p build "$DEST_DIR"
+BUILD_STAGE="$(mktemp -d "$REPO_ROOT/build/daylook.XXXXXXXX")"
+INSTALL_STAGE=""
+trap 'rm -rf "$BUILD_STAGE"; if [[ -n "$INSTALL_STAGE" ]]; then rm -rf "$INSTALL_STAGE"; fi' EXIT
 echo "==> Running PyInstaller"
 "$BUILD_VENV/bin/pyinstaller" packaging/daylook.spec \
-    --noconfirm --distpath dist --workpath build/pyi
+    --noconfirm --distpath "$BUILD_STAGE" --workpath "$BUILD_STAGE/work"
 
-APP="dist/Daylook.app"
+APP="$BUILD_STAGE/Daylook.app"
 BIN="$APP/Contents/MacOS/Daylook"
 if [[ ! -x "$BIN" ]]; then
     echo "!! Build failed: $BIN not found" >&2
     exit 1
+fi
+
+if [[ "${DAYLOOK_LIVE_UI:-0}" == "1" ]]; then
+    /usr/bin/plutil -insert DaylookLiveJournalDirectory -string "$REPO_ROOT/daylook/api/static" \
+        "$APP/Contents/Info.plist"
+    echo "==> Journal refresh will read the interface from this checkout"
 fi
 
 echo "==> Code-signing the bundle"
@@ -78,17 +99,22 @@ codesign --verify --deep --strict "$APP" && echo "    signature OK ($(codesign -
 # (which would itself defeat TCC persistence during testing).
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 
-echo "==> Smoke-testing the frozen app (boots server, checks /health)"
-# Point at a throwaway home so the smoke run never touches the real journal.
-SMOKE_HOME="$(mktemp -d)"
-if DAYLOOK_HOME="$SMOKE_HOME" "$BIN" --smoke --no-browser; then
-    echo "==> Smoke test PASSED"
-else
-    echo "!! Smoke test FAILED — the bundle boots but /health did not answer" >&2
-    rm -rf "$SMOKE_HOME"
-    exit 1
-fi
-rm -rf "$SMOKE_HOME"
+echo "==> Checking the packaged offline pipeline"
+"$BIN" --self-test
 
-echo "==> Done: $APP"
-du -sh "$APP" | awk '{print "    bundle size: " $1}'
+if [[ "${DAYLOOK_SKIP_SMOKE:-0}" == "1" ]]; then
+    echo "==> Live server smoke test SKIPPED by environment; run --smoke before distributing."
+else
+    echo "==> Smoke-testing the frozen app"
+    DAYLOOK_HOME="$BUILD_STAGE/smoke-home" "$BIN" --smoke --no-browser
+fi
+
+echo "==> Installing the bundle in $DEST_DIR"
+INSTALL_STAGE="$(mktemp -d "$DEST_DIR/.daylook-update.XXXXXXXX")"
+ditto "$APP" "$INSTALL_STAGE/Daylook.app"
+codesign --verify --deep --strict "$INSTALL_STAGE/Daylook.app"
+"$PY" packaging/replace_bundle.py "$INSTALL_STAGE/Daylook.app" "$DEST_DIR/Daylook.app"
+echo "==> Done: $DEST_DIR/Daylook.app"
+if [[ "${1:-}" == "--install" ]]; then
+    echo "Quit and reopen Daylook to use this build."
+fi

@@ -1,11 +1,10 @@
 [project]
 name = "daylook"
-version = "0.1.0"
+version = "0.2.0"
 description = "A local work-journal that turns raw screen activity into a semantic daily timeline."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "google-adk",
     "python-dotenv>=1.0",
     "Pillow>=10.0",
     "fastapi>=0.110",
@@ -18,7 +17,7 @@ dependencies = [
 daylook = "daylook.launcher:main"
 
 [project.optional-dependencies]
-# Real capture script only — macOS-specific, not needed for the mock pipeline.
+# Real capture layer — macOS-specific, not needed for offline/mock tests.
 capture = [
     "mss>=9.0",
     "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",   # NSWorkspace (frontmost app)
@@ -36,7 +35,7 @@ build-backend = "setuptools.build_meta"
 include = ["daylook*"]
 
 [tool.setuptools.package-data]
-daylook = ["api/static/*"]
+daylook = ["api/static/*", "bin/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
