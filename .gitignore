@@ -12,7 +12,6 @@ env/
 # Environment / secrets
 .env
 *.env
-!.env.example
 
 # Local runtime data (never commit captured screen data or the sqlite store)
 .daylook/
@@ -30,38 +29,12 @@ env/
 .mypy_cache/
 .ruff_cache/
 
-# Eval harness local state (cache + db + captures)
-.eval_home/
-
-# Dev data profile (scripts/dev-env.sh) — mock events, dev journal, dev cache
+# Local scratch homes
 .dev_home/
-
-# Relay verification scratch home (throwaway mock events used to prove the relay path)
-.relay_test_home/
-
-# Relay invite tokens — generated per deploy, never committed
-relay/tokens.txt
-
-# ADK dev-UI (`adk web`) runtime state (per-session SQLite, etc.)
-.adk/
-
-# Launcher first-run verification scratch home
 .launch_test_home/
-
-# PyInstaller build env + artifacts
-packaging/.build-venv/
-build/
-dist/
-
-# Frozen-app verification scratch home
 .frozen_test_home/
-
-# Vercel (web/ funnel) — local project link + pulled env, never committed
-.vercel/
-.env*.local
-
-# Relay integration-test scratch data
-.relay_test_home/
-
-# Local handoff/progress doc — kept on disk, never committed
 PROGRESS.md
+
+# PyInstaller build venv + compiled native OCR helper (built from packaging/ocr.swift)
+packaging/.build-venv/
+daylook/bin/
