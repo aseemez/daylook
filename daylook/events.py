@@ -27,11 +27,15 @@ class CaptureEvent:
     # the model — see the Analyst's keyframe selection). Defaults to "switch" so every
     # pre-heartbeat sidecar and fixture loads unchanged.
     kind: str = "switch"
+    observed_end: str | None = None
 
     # --- serialization ---
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if self.observed_end is None:
+            del data["observed_end"]
+        return data
 
     @classmethod
     def from_dict(cls, d: dict) -> "CaptureEvent":
@@ -41,6 +45,7 @@ class CaptureEvent:
             app_name=d["app_name"],
             window_title=d["window_title"],
             kind=d.get("kind", "switch"),
+            observed_end=d.get("observed_end"),
         )
 
     @property
@@ -57,7 +62,9 @@ class CaptureEvent:
 
     def write_sidecar(self, folder: Path) -> Path:
         path = self.sidecar_path(folder)
-        path.write_text(json.dumps(self.to_dict(), indent=2))
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(self.to_dict(), indent=2))
+        temporary.replace(path)
         return path
 
 
@@ -69,7 +76,19 @@ def load_event(sidecar: Path) -> CaptureEvent:
 def load_events(folder: Path) -> list[CaptureEvent]:
     """Load all events in a folder, sorted by timestamp then event_id (stable order)."""
     folder = Path(folder)
-    events = [load_event(p) for p in folder.glob("*.json")]
+    events = []
+    for path in folder.glob("*.json"):
+        try:
+            event = load_event(path)
+            if event.observed_end is not None:
+                if datetime.fromisoformat(event.observed_end) <= event.dt:
+                    continue
+            event.dt  # reject an invalid timestamp before it can block the whole backlog
+            if Path(event.event_id).name != event.event_id or not event.event_id:
+                continue
+            events.append(event)
+        except (ValueError, TypeError, KeyError, OSError):
+            continue  # retain unreadable files for recovery; process the valid events
     return sorted(events, key=lambda e: (e.timestamp, e.event_id))
 
 

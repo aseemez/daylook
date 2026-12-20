@@ -1,14 +1,11 @@
-"""Capture Agent (build step 2).
+"""Capture event ingestion.
 
 Responsibility (and nothing more): read pending capture events, group them into batches
 (logical sessions / bounded time windows), hand each batch to the Analyst, and move ingested
 events out of ``pending/`` into ``processed/``. **No reasoning lives here** — the batching is
 purely deterministic (time gaps and size caps), so it costs no model calls.
 
-Read path.  The Capture Agent's only way to see files is through an ``EventSource``. The
-*intended* implementation is an MCP filesystem server (``@modelcontextprotocol/server-filesystem``);
-see ``daylook/agents/capture_mcp.py``. ``FilesystemEventSource`` below is the honest
-plain-tool fallback that CLAUDE.md explicitly blesses so the pipeline is never blocked on MCP.
+Read path. The Capture Agent reads pending event sidecars through ``FilesystemEventSource``.
 """
 
 from __future__ import annotations
@@ -131,10 +128,7 @@ class CaptureAgent:
         if source is not None:
             self.source = source
         else:
-            # Lazy import avoids a capture <-> capture_mcp circular import. Prefers the MCP
-            # read path (intended interface), falls back to plain filesystem if unavailable.
-            from daylook.agents.capture_mcp import make_event_source
-            self.source = make_event_source(self.pending)
+            self.source = FilesystemEventSource(self.pending)
 
     def read_pending(self) -> list[CaptureEvent]:
         return self.source.list_events()

@@ -37,12 +37,14 @@ Run it:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import io
 import json
 import time
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PIL import Image
@@ -63,10 +65,39 @@ WindowKey = tuple[str, str]
 _SKIP_OWNERS = {
     "Window Server", "Dock", "Control Center", "Notification Center", "Spotlight",
     "Wallpaper", "WindowManager", "Screenshot", "Universal Control", "coreautha",
+    "UserNotificationCenter", "SecurityAgent", "loginwindow",
 }
+
+# Layer-zero windows include browser tooltips and small accessibility surfaces.
+# Avoid attributing an entire activity to one of those transient overlays.
+MIN_CONTENT_WINDOW_SIDE = 80
 
 
 # --- Debounce state machine (pure, no OS calls — this is what the tests exercise) -----
+
+def select_window(windows: list[dict], active_pid: int | None = None) -> dict | None:
+    """Pick the focused app's visible window, not the other Split View pane."""
+    for window in windows:
+        if window.get("kCGWindowLayer", 1) != 0:
+            continue
+        if active_pid is not None and window.get("kCGWindowOwnerPID") != active_pid:
+            continue
+        bounds = window.get("kCGWindowBounds")
+        if bounds and min(bounds.get("Width", 0), bounds.get("Height", 0)) < MIN_CONTENT_WINDOW_SIDE:
+            continue
+        owner = (window.get("kCGWindowOwnerName") or "").strip()
+        if owner and owner not in _SKIP_OWNERS:
+            return window
+    return None
+
+
+def clipped_window_region(bounds: dict, desktop: dict) -> dict | None:
+    """Screen coordinates can be negative when a display is left/above the primary."""
+    x = max(int(bounds["X"]), desktop["left"])
+    y = max(int(bounds["Y"]), desktop["top"])
+    right = min(int(bounds["X"] + bounds["Width"]), desktop["left"] + desktop["width"])
+    bottom = min(int(bounds["Y"] + bounds["Height"]), desktop["top"] + desktop["height"])
+    return {"left": x, "top": y, "width": right - x, "height": bottom - y} if right > x and bottom > y else None
 
 @dataclass
 class DebounceState:
@@ -154,6 +185,10 @@ class BlindnessDetector:
     def __init__(self, threshold: int = 3):
         self.threshold = threshold
         self.identical_switches = 0
+        self.missed_poll_seconds = 0
+        self.waiting_for_image = False
+        self.current_app = ""
+        self.current_title = ""
         self._prev_hash: str | None = None
 
     def observe(self, kind: str, image_hash: str) -> None:
@@ -247,6 +282,18 @@ def screen_unavailable() -> bool:
         return False
 
 
+def recent_input(now, last_poll):
+    """Recognize reading and typing on a static page without inspecting input contents."""
+    try:
+        from Quartz import (CGEventSourceSecondsSinceLastEventType,
+                            kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType)
+        idle = CGEventSourceSecondsSinceLastEventType(
+            kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType)
+        return 0 <= idle < max(3.0, max(0.0, now - last_poll) + 0.5)
+    except (ImportError, OSError):
+        return False
+
+
 def preflight_screen_permission() -> bool | None:
     """Ask macOS whether this process may record the screen. None = can't tell (no Quartz,
     or an OS too old for the preflight API) — treated as 'assume ok', never as an error."""
@@ -290,6 +337,10 @@ def write_health(
             "identical_switches": detector.identical_switches if detector else 0,
             "running": running,
             "state": state,
+            "missed_poll_seconds": detector.missed_poll_seconds if detector else 0,
+            "waiting_for_image": bool(detector and detector.waiting_for_image),
+            "current_app": (detector.current_app if detector and state == "recording" else ""),
+            "current_title": (detector.current_title if detector and state == "recording" else ""),
             "updated": datetime.now().isoformat(timespec="seconds"),
         }))
     except OSError:
@@ -306,13 +357,70 @@ def read_health() -> dict | None:
 
 # --- OS access (lazily imported; only touched when actually capturing) ----------------
 
+@contextmanager
+def recording_activity():
+    """Keep the menu-bar recorder scheduled while still allowing normal Mac sleep."""
+    try:
+        from Foundation import NSProcessInfo, NSActivityUserInitiatedAllowingIdleSystemSleep
+    except ImportError:
+        yield
+        return
+    process = NSProcessInfo.processInfo()
+    token = process.beginActivityWithOptions_reason_(
+        NSActivityUserInitiatedAllowingIdleSystemSleep, "Recording the active window")
+    try:
+        yield
+    finally:
+        process.endActivity_(token)
+
+
+class WindowFrames:
+    """One optional image in flight. Measuring foreground time never waits for it."""
+
+    def __init__(self, grab):
+        self.grab = grab
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="daylook-frame")
+        self.future = None
+        self.target = None
+        self.requested_at = 0.
+        self.ready = None
+
+    def reset(self):
+        self.target = self.ready = None
+
+    def poll(self, target, now):
+        if self.future is not None and self.future.done():
+            try:
+                frame = self.future.result()
+            except Exception:
+                frame = None  # The foreground observation is still valid.
+            if target == self.target and now - self.requested_at <= 2 * HEARTBEAT_SECONDS:
+                self.ready = frame
+            self.future = None
+        if target != self.target:
+            self.reset()
+        if self.future is None and (target != self.target or now - self.requested_at >= HEARTBEAT_SECONDS):
+            self.target, self.requested_at = target, now
+            self.future = self.worker.submit(self.grab, target)
+
+    def take(self):
+        frame, self.ready = self.ready, None
+        return frame
+
+    def close(self):
+        self.reset()
+        self.worker.shutdown(wait=False, cancel_futures=True)
+
+
 @dataclass
 class _Backend:
     """Bundle of the platform capture callables, resolved once via :func:`_load_backend`."""
 
-    frontmost: object            # () -> (app_name, window_title)
-    grab_primary: object         # () -> PIL.Image.Image (full-res primary display)
+    frontmost: object            # () -> WindowKey | None
+    grab_primary: object         # () -> PIL.Image.Image | None
     close: object = field(default=lambda: None)
+    prepare: object = field(default=lambda: None)
+    reset: object = field(default=lambda: None)
 
 
 def _load_backend(need_screenshots: bool = True) -> _Backend:
@@ -339,7 +447,7 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
     except ImportError:  # pragma: no cover - Quartz missing is unusual if AppKit present
         CGWindowListCopyWindowInfo = None  # type: ignore
 
-    def frontmost() -> WindowKey:
+    def focused_window():
         # Source of truth is the window-server z-order (CGWindowList), queried fresh on every
         # call. NSWorkspace.frontmostApplication() is deliberately NOT used as the primary signal:
         # in a long-running headless script (no NSApplication run loop) it returns a STALE value —
@@ -350,16 +458,41 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
             windows = CGWindowListCopyWindowInfo(
                 kCGWindowListOptionOnScreenOnly, kCGNullWindowID
             ) or []
-            for w in windows:
-                if w.get("kCGWindowLayer", 1) != 0:  # skip menubar/dock/control-center chrome
-                    continue
-                owner = (w.get("kCGWindowOwnerName") or "").strip()
-                if not owner or owner in _SKIP_OWNERS:
-                    continue
-                return (owner, w.get("kCGWindowName", "") or "")
-        # Fallback only if Quartz is somehow unavailable (may be stale, but better than nothing).
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return (app.localizedName() or "Unknown", "")
+            # The packaged app owns an NSApplication run loop, so NSWorkspace's
+            # frontmost PID is kept current. Restrict z-order to that app: the
+            # first visible window alone is not reliable in Split View/Stage Manager.
+            # CLI capture has no AppKit main loop; retain the Quartz-only fallback.
+            import sys
+            active = None
+            pid = None
+            if getattr(sys, "frozen", False):
+                active = NSWorkspace.sharedWorkspace().frontmostApplication()
+                pid = active.processIdentifier() if active else None
+            w = select_window(windows, pid)
+            if w is not None:
+                owner = w["kCGWindowOwnerName"].strip()
+                bounds = w.get("kCGWindowBounds")
+                rect = tuple(int(bounds[k]) for k in ("X", "Y", "Width", "Height")) if bounds else None
+                return (owner, w.get("kCGWindowName", "") or ""), w.get("kCGWindowNumber"), rect
+            if active is not None:
+                name = str(active.localizedName() or "")
+                if name and name not in _SKIP_OWNERS and name != "Finder" and active.activationPolicy() == 0:
+                    return (name, ""), None, None
+            return None
+        return None
+
+    target = None
+
+    def frontmost():
+        nonlocal target
+        target = focused_window()
+        if target:
+            return target[0]
+        if not need_screenshots:
+            active = NSWorkspace.sharedWorkspace().frontmostApplication()
+            if active:
+                return active.localizedName() or "Unknown", ""
+        return None
 
     if not need_screenshots:
         # dry-run: detect switches without ever grabbing the screen.
@@ -375,15 +508,25 @@ def _load_backend(need_screenshots: bool = True) -> _Backend:
             "Real capture needs mss for screenshots. Install with: pip install mss"
         ) from e
 
-    sct = mss.mss()
-
-    def grab_primary() -> Image.Image:
-        # monitors[1] is the primary display (monitors[0] is the "all displays" bbox).
-        mon = sct.monitors[1]
-        shot = sct.grab(mon)
+    def grab(target):
+        if not target:
+            return None
+        _, _, rect = target
+        if not rect or screen_unavailable():
+            return None
+        bounds = dict(zip(("X", "Y", "Width", "Height"), rect))
+        with mss.mss() as sct:
+            region = clipped_window_region(bounds, sct.monitors[0])
+            if not region:
+                return None
+            shot = sct.grab(region)
+        if screen_unavailable():
+            return None
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
-    return _Backend(frontmost=frontmost, grab_primary=grab_primary, close=sct.close)
+    frames = WindowFrames(grab)
+    return _Backend(frontmost, frames.take, frames.close,
+                    lambda: frames.poll(target, time.monotonic()), frames.reset)
 
 
 # --- Event writing --------------------------------------------------------------------
@@ -393,7 +536,8 @@ def _downscale(im: Image.Image) -> Image.Image:
     long_edge = max(im.size)
     if long_edge > config.IMAGE_MAX_EDGE:
         scale = config.IMAGE_MAX_EDGE / long_edge
-        im = im.resize((round(im.width * scale), round(im.height * scale)), Image.LANCZOS)
+        size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
+        im = im.resize(size, Image.LANCZOS)
     return im
 
 
@@ -420,16 +564,61 @@ def write_event(event: CaptureEvent, image: Image.Image, pending: Path) -> str:
 
     Returns the JPEG's md5 so the caller can feed the :class:`BlindnessDetector` without
     re-reading the file it just wrote."""
-    event.write_sidecar(pending)
     buf = io.BytesIO()
     _downscale(image).save(buf, "JPEG", quality=config.IMAGE_JPEG_QUALITY)
     data = buf.getvalue()
-    event.image_path(pending).write_bytes(data)
+    temp = event.image_path(pending).with_suffix(".jpg.tmp")
+    temp.write_bytes(data)
+    temp.replace(event.image_path(pending))
+    event.write_sidecar(pending)  # publish metadata last: readers now see a complete pair
     return hashlib.md5(data).hexdigest()
+
+
+class FocusClock:
+    """Close spans from successive foreground polls; a gap ends at the last good poll."""
+
+    def __init__(self, save, interval, max_poll_gap):
+        self.save = save
+        self.interval = min(config.HEARTBEAT_SECONDS, max(1, int(interval)))
+        self.max_poll_gap = max_poll_gap
+        self.missed_seconds = 0
+        self.key = self.start = self.last = self.image = None
+        self.kind = "switch"
+
+    def _flush(self, end):
+        while self.start < end:
+            midnight = self.start.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+            stop = min(end, midnight, self.start + timedelta(seconds=self.interval))
+            event = make_event(*self.key, self.start, kind=self.kind)
+            self.save(replace(event, observed_end=stop.isoformat()), self.image)
+            self.start, self.kind, self.image = stop, "heartbeat", None
+
+    def stop(self):
+        if self.key is not None:
+            self._flush(self.last)
+        self.key = self.image = None
+
+    def observe(self, key, when, image=None):
+        when = when.replace(microsecond=0)
+        if self.key is not None:
+            elapsed = (when - self.last).total_seconds()
+            if not 0 <= elapsed <= self.max_poll_gap:
+                self.missed_seconds += max(0, int(elapsed))
+                self.stop()
+        if key != self.key:
+            if self.key is not None:
+                self._flush(when)
+            self.key, self.start, self.kind, self.image = key, when, "switch", None
+        self.last = when
+        if image is not None:
+            self.image = image
+        if (when - self.start).total_seconds() >= self.interval:
+            self._flush(when)
 
 
 # --- Capture loop ---------------------------------------------------------------------
 
+@recording_activity()
 def run(
     pending: Path | None = None,
     poll_seconds: float = POLL_SECONDS,
@@ -516,21 +705,56 @@ def run(
     if not dry_run:
         permission = preflight_screen_permission()
         if permission is False:
-            print("[real_capture] WARNING: macOS Screen Recording permission is NOT granted "
-                  "to this app — screenshots will show only the wallpaper. Grant it in "
-                  "System Settings > Privacy & Security > Screen Recording (this resets "
-                  "after app updates).")
+            # Publish the state before requesting access. The OS prompt can block.
+            backend.close()
+            write_health(permission, detector, running=False, state="permission_required")
             request_screen_permission()
+            raise RuntimeError(
+                "Enable Daylook in System Settings → Privacy & Security → "
+                "Screen & System Audio Recording, then reopen Daylook if asked."
+            )
         write_health(permission, detector, running=True)
 
+    def save_interval(event, image):
+        nonlocal written
+        if image is None:
+            event.write_sidecar(pending)
+        else:
+            detector.observe(event.kind, write_event(event, image, pending))
+        written += 1
+        write_health(permission, detector, running=True)
+
+    clock = FocusClock(save_interval, heartbeat_seconds, max(5, 5 * poll_seconds))
+    measure = not dry_run and heartbeat_seconds > 0
+
+    from daylook import settings as _settings
+    _cached_settings: dict = {}
+    _cached_settings_mtime: float | None = -1.0
+
+    def _current_settings() -> dict:
+        nonlocal _cached_settings, _cached_settings_mtime
+        sp = _settings.settings_path()
+        try:
+            mtime = sp.stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime != _cached_settings_mtime:
+            _cached_settings = _settings.load()
+            _cached_settings_mtime = mtime
+        return _cached_settings
+
     # Pause machinery. Manual pause = the pause_event; auto-pause = the StaleTracker.
-    stale_seconds = (stale_pause_seconds if stale_pause_seconds is not None
-                     else float(config.STALE_PAUSE_SECONDS))
+    if stale_pause_seconds is not None:
+        stale_seconds = float(stale_pause_seconds)
+    else:
+        stale_seconds = float(_current_settings().get("idle_pause_minutes", 0)) * 60.0
     auto_pause_on = stale_seconds > 0 and not dry_run
     tracker = StaleTracker(stale_seconds, start)
     probe_interval = heartbeat_seconds if heartbeat_seconds > 0 else 12.0
     auto_paused = False
     last_pause_reason = "recording"  # tracks manual "paused" vs "system_sleep" vs recording
+    last_image_at = start
+    last_input_check = start
     last_probe_at = start
 
     # Screen-off watch: lock / display sleep pauses instantly (see screen_unavailable).
@@ -577,6 +801,8 @@ def run(
                     write_health(permission, detector, running=True, state=reason)
                 last_pause_reason = reason
             if manual_paused or system_paused:
+                clock.stop()
+                backend.reset()
                 _wait()
                 continue
 
@@ -601,14 +827,61 @@ def run(
                     if not dry_run:
                         write_health(permission, detector, running=True)
             if now_off:
+                clock.stop()
+                backend.reset()
                 _wait()
                 continue
 
             key = backend.frontmost()
             now = time.monotonic()
 
+            if key is None:
+                clock.stop()
+                backend.reset()
+                state = DebounceState()
+                last_emit_at = now
+                tracker.last_change_at = now
+                auto_paused = False
+                if not dry_run:
+                    write_health(permission, detector, running=True, state="no_window")
+                _wait()
+                continue
+
+            cfg = _current_settings()
+            if stale_pause_seconds is None:
+                desired_stale = float(cfg.get("idle_pause_minutes", 0)) * 60.0
+                if desired_stale != stale_seconds:
+                    stale_seconds = desired_stale
+                    auto_pause_on = stale_seconds > 0 and not dry_run
+                    tracker.threshold = stale_seconds
+                    if not auto_pause_on and auto_paused:
+                        auto_paused = False
+                        tracker.last_change_at = now
+                        write_health(permission, detector, running=True)
+            excluded = cfg.get("excluded_apps", [])
+            if key[0].casefold() in {name.casefold() for name in excluded}:
+                clock.stop()
+                backend.reset()
+                state = DebounceState()
+                last_emit_at = now
+                tracker.last_change_at = now
+                auto_paused = False
+                detector.current_app = ""
+                detector.current_title = ""
+                if not dry_run:
+                    write_health(permission, detector, running=True, state="excluded")
+                _wait()
+                continue
+
+            backend.prepare()
+            input_active = auto_pause_on and recent_input(now, last_input_check)
+            last_input_check = now
+            if input_active:
+                tracker.last_change_at = now
+
             # Auto-pause: screen frozen past the threshold -> empty chair, stop heartbeating.
             if auto_pause_on and not auto_paused and tracker.stale(now):
+                clock.stop()
                 auto_paused = True
                 print(f"[real_capture] screen unchanged for {stale_seconds/60:.0f} min — "
                       "auto-paused (resumes on activity).")
@@ -616,10 +889,11 @@ def run(
             if auto_paused:
                 # Probe for life: a window switch resumes instantly; otherwise compare a
                 # cheap frame signature at heartbeat cadence.
-                revived = key != state.committed
+                revived = input_active or key != state.committed
                 if not revived and now - last_probe_at >= probe_interval:
                     last_probe_at = now
-                    revived = tracker.observe_frame(frame_signature(backend.grab_primary()), now)
+                    frame = backend.grab_primary()
+                    revived = frame is not None and tracker.observe_frame(frame_signature(frame), now)
                 if revived:
                     auto_paused = False
                     state = DebounceState()
@@ -630,6 +904,35 @@ def run(
                 else:
                     _wait()
                     continue
+
+            if measure:
+                image = backend.grab_primary()
+                if _stopping() or any(gate is not None and gate.is_set()
+                                      for gate in (pause_event, system_pause_event)):
+                    clock.stop()
+                    continue
+                if clock.key is None:
+                    last_image_at = now
+                if key != clock.key:
+                    tracker.observe_switch(now)
+                    detector.current_app = key[0]
+                    detector.current_title = (key[1] or "")[:120]
+                    write_health(permission, detector, running=True)
+                else:
+                    detector.current_app = key[0]
+                    detector.current_title = (key[1] or "")[:120]
+                if image is not None:
+                    tracker.observe_frame(frame_signature(image), now)
+                state.committed = key
+                if image is not None:
+                    last_image_at = now
+                detector.waiting_for_image = now - last_image_at > 2 * config.HEARTBEAT_SECONDS
+                detector.missed_poll_seconds = clock.missed_seconds
+                clock.observe(key, datetime.now(), image)
+                if (once and written) or (max_events is not None and written >= max_events):
+                    break
+                _wait()
+                continue
 
             state, emit = advance(state, key, now, debounce_seconds)
             kind = "switch"
@@ -643,16 +946,21 @@ def run(
                     print(f"[{kind}] {when:%H:%M:%S}  {app_name} — {window_title!r}")
                 else:
                     img = backend.grab_primary()
+                    if (_stopping()
+                            or (pause_event is not None and pause_event.is_set())
+                            or (system_pause_event is not None and system_pause_event.is_set())):
+                        continue
                     event = make_event(app_name, window_title, when, kind=kind)
-                    frame_hash = write_event(event, img, pending)
+                    if img is None:
+                        event.write_sidecar(pending)
+                    else:
+                        detector.observe(kind, write_event(event, img, pending))
+                        tracker.observe_frame(frame_signature(img), now)
                     written += 1
-                    print(f"[event]  {event.event_id}  ({kind})  {app_name} — {window_title!r}")
-                    detector.observe(kind, frame_hash)
                     # Feed the staleness clock: a switch is activity by definition; a
                     # heartbeat only counts if its content actually changed.
                     if kind == "switch":
                         tracker.observe_switch(now)
-                    tracker.observe_frame(frame_signature(img), now)
                     write_health(permission, detector, running=True)
                     if detector.blind and not was_blind:
                         print("[real_capture] WARNING: the last "
@@ -667,6 +975,7 @@ def run(
     except KeyboardInterrupt:
         print(f"\n[real_capture] stopped. Wrote {written} event(s) to {pending}.")
     finally:
+        clock.stop()
         if not dry_run:
             write_health(permission, detector, running=False)
         backend.close()

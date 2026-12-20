@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import os
 
-from google.genai import types
 
 # Ceiling on a single one-shot agent call. Without it a stalled connection (laptop asleep
 # mid-request, provider outage) hangs the calling thread FOREVER — one background analyst
@@ -20,6 +19,7 @@ CALL_TIMEOUT_SECONDS = int(os.environ.get("DAYLOOK_CALL_TIMEOUT_SECONDS", "240")
 
 
 async def _run_async(agent, message: str) -> str:
+    from google.genai import types
     from google.adk.runners import InMemoryRunner
 
     runner = InMemoryRunner(agent=agent, app_name=f"daylook-{agent.name}")
