@@ -25,6 +25,8 @@ capture = [
 ]
 dev = [
     "pytest>=8.0",
+    "httpx>=0.27",
+    "httpx2",
 ]
 
 [build-system]
