@@ -118,3 +118,158 @@ def test_unavailable_db_is_a_quiet_no_op(tmp_path):
     res = st.import_screentime(mem, db_path=tmp_path / "nope.db")
     assert res["available"] is False and res["imported"] == 0
     mem.store.close()
+
+
+def _make_segb2(records: list[tuple[float, bytes]]) -> bytes:
+    """Build a valid synthetic Apple Biome SEGB v2 segment file."""
+    import struct
+    body = bytearray()
+    trailers = []
+    for ts, payload in records:
+        while len(body) % 4 != 0:
+            body.append(0)
+        body += struct.pack("<II", 0, 10) + payload
+        trailers.append(struct.pack("<IId", len(body), 1, ts))
+    while len(body) % 4 != 0:
+        body.append(0)
+    header = struct.pack("<4sId16s", b"SEGB", len(records), records[0][0], b"\x00" * 16)
+    return header + bytes(body) + b"".join(reversed(trailers))
+
+
+def _pb_infocus(bundle_id: str, ts: float, starting: bool) -> bytes:
+    import struct
+    out = bytearray([0x10, 0x01, 0x18, 1 if starting else 0])
+    out += bytes([0x21]) + struct.pack("<d", ts)
+    b = bundle_id.encode("utf-8")
+    out += bytes([0x32, len(b)]) + b
+    return bytes(out)
+
+
+def test_biome_segb2_parses_remote_iphone_and_ipad(tmp_path):
+    t0 = _mac_abs(2026, 12, 15, 21, 0)
+    t1 = _mac_abs(2026, 12, 15, 21, 20)
+    t2 = _mac_abs(2026, 12, 15, 21, 5)
+    t3 = _mac_abs(2026, 12, 15, 21, 15)
+
+    iphone_dir = tmp_path / "streams/restricted/App.InFocus/remote/IPHONE-UUID"
+    ipad_dir = tmp_path / "streams/restricted/App.InFocus/remote/IPAD-UUID"
+    iphone_dir.mkdir(parents=True)
+    ipad_dir.mkdir(parents=True)
+
+    (iphone_dir / "001").write_bytes(_make_segb2([
+        (t0, _pb_infocus("com.atebits.Tweetie2", t0, True)),
+        (t1, _pb_infocus("com.atebits.Tweetie2", t1, False)),
+    ]))
+    (ipad_dir / "001").write_bytes(_make_segb2([
+        (t2, _pb_infocus("com.goodnotesapp.x", t2, True)),
+        (t3, _pb_infocus("com.goodnotesapp.x", t3, False)),
+    ]))
+
+    rows = st.read_biome_app_usage(tmp_path)
+    assert len(rows) == 2
+    by_day = st.usage_to_blocks_by_day(rows, min_seconds=15)
+    assert set(by_day) == {"2026-12-15"}
+    summary = {(b["source"], b["app_name"]): b["duration_seconds"] for b in by_day["2026-12-15"]}
+    assert summary == {("iphone", "X"): 1200, ("ipad", "GoodNotes"): 600}
+
+
+def test_biome_unclosed_sessions_short_vs_long_gap_and_sync_time(tmp_path):
+    t0 = _mac_abs(2026, 12, 13, 12, 39)
+    # Brief unclosed WeChat (11s) closed by Chess start; then Chess never stops until Passbook 4h26m later
+    t_chess = t0 + 11
+    t_passbook = t_chess + 4 * 3600 + 26 * 60
+    t_passbook_end = t_passbook + 52
+    # Equal-timestamp START then STOP must NOT invert order
+    t_same = t_passbook_end + 10
+
+    iphone_dir = tmp_path / "streams/restricted/App.InFocus/remote/IPHONE-UUID"
+    iphone_dir.mkdir(parents=True)
+    (iphone_dir / "001").write_bytes(_make_segb2([
+        (t0, _pb_infocus("com.tencent.xin", t0, True)),
+        (t_chess, _pb_infocus("com.chess.iphone", t_chess, True)),
+        (t_passbook, _pb_infocus("com.apple.Passbook", t_passbook, True)),
+        (t_passbook_end, _pb_infocus("com.apple.Passbook", t_passbook_end, False)),
+        (t_same, _pb_infocus("com.apple.camera", t_same, True)),
+        (t_same, _pb_infocus("com.apple.camera", t_same, False)),
+    ]))
+
+    # Create WAL-mode sync.db with DevicePeer.last_sync_date
+    sync_dir = tmp_path / "sync"
+    sync_dir.mkdir(parents=True)
+    sync_db = sync_dir / "sync.db"
+    conn = sqlite3.connect(sync_db)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE DevicePeer (device_identifier TEXT, platform INTEGER, last_sync_date REAL)")
+    sync_epoch = datetime(2026, 12, 15, 11, 37, 13).timestamp()
+    conn.execute("INSERT INTO DevicePeer VALUES (?, ?, ?)", ("IPHONE-UUID", 2, sync_epoch))
+    conn.commit()
+    conn.close()
+
+    rows, gaps, sync_times = st.read_biome_app_usage_detailed(tmp_path)
+    # Short unclosed WeChat (11s) recovered + Passbook (52s) paired; 4h26m Chess NOT fabricated!
+    by_bundle = {r.bundle_id: r.duration_seconds for r in rows}
+    assert by_bundle == {"com.tencent.xin": 11, "com.apple.Passbook": 52}
+    # Long unclosed Chess reported as TelemetryGap
+    assert len(gaps) == 1
+    assert gaps[0].bundle_id == "com.chess.iphone"
+    assert gaps[0].gap_seconds == 4 * 3600 + 26 * 60
+    assert gaps[0].reason == "unclosed_session"
+    # Sync timestamp read cleanly from WAL sync.db
+    assert sync_times["IPHONE-UUID"] == "2026-12-15T11:37:13"
+    # import_screentime preserves short real sessions (>= 1s)
+    by_day = st.usage_to_blocks_by_day(rows, min_seconds=1)
+    assert sum(b["duration_seconds"] for b in by_day["2026-12-13"]) == 63
+
+
+def test_biome_allows_five_hour_paired_session_and_manual_source_tag(tmp_path):
+    t0 = _mac_abs(2026, 12, 13, 12, 39)
+    t1 = t0 + 5 * 3600  # 5-hour continuous Chess marathon with real STOP
+    iphone_dir = tmp_path / "streams/restricted/App.InFocus/remote/IPHONE-UUID"
+    iphone_dir.mkdir(parents=True)
+    (iphone_dir / "001").write_bytes(_make_segb2([
+        (t0, _pb_infocus("com.chess.iphone", t0, True)),
+        (t1, _pb_infocus("com.chess.iphone", t1, False)),
+    ]))
+    rows, gaps, _ = st.read_biome_app_usage_detailed(tmp_path)
+    assert len(rows) == 1 and rows[0].duration_seconds == 5 * 3600
+    assert gaps == []
+
+    store = Store(tmp_path / "j.sqlite")
+    bid = store.add_block(
+        "2026-12-13", "2026-12-13T12:39:17", "2026-12-13T17:05:01",
+        "📱 Chess", "Chess", "other", 15944, manual=True, source="iphone",
+    )
+    blk = store.get_block(bid)
+    assert blk["source"] == "iphone" and blk["manual"] == 1
+    store.close()
+
+
+def test_midnight_crossing_gap_splits_across_both_days(tmp_path, monkeypatch):
+    t0 = _mac_abs(2026, 12, 15, 22, 27)
+    t1 = _mac_abs(2026, 12, 16, 0, 28)
+    iphone_dir = tmp_path / "streams/restricted/App.InFocus/remote/IPHONE-UUID"
+    iphone_dir.mkdir(parents=True)
+    (iphone_dir / "001").write_bytes(_make_segb2([
+        (t0, _pb_infocus("com.chess.iphone", t0, True)),
+        (t1, _pb_infocus("com.apple.SleepLockScreen", t1, True)),
+        (t1 + 5, _pb_infocus("com.apple.Preferences", t1 + 5, True)),
+        (t1 + 40, _pb_infocus("com.apple.Preferences", t1 + 40, False)),
+    ]))
+
+    monkeypatch.setattr(st, "biome_root", lambda: tmp_path)
+    monkeypatch.setattr(st, "read_app_usage", lambda _p=None: [])
+    store = Store(tmp_path / "j.sqlite")
+
+    class _Mem:
+        pass
+    mem = _Mem()
+    mem.store = store
+    res = st.import_screentime(mem)
+    assert "2026-12-15" in res["gaps_by_day"]
+    assert "2026-12-16" in res["gaps_by_day"]
+    g15 = res["gaps_by_day"]["2026-12-15"][0]
+    g16 = res["gaps_by_day"]["2026-12-16"][0]
+    assert g15["start"] == "2026-12-15T22:27:00" and g15["next_event"] == "2026-12-16T00:00:00"
+    assert g16["start"] == "2026-12-16T00:00:00" and g16["next_event"] == "2026-12-16T00:28:00"
+    assert g16["gap_seconds"] == 28 * 60
+    store.close()
